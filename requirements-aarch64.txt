@@ -1,0 +1,29 @@
+# aarch64 variant of requirements.txt (see constraints-aarch64.txt):
+#   uv venv --python 3.12 .venv
+#   uv pip install --python .venv/bin/python -r requirements-aarch64.txt -c constraints-aarch64.txt --index-strategy unsafe-best-match
+--extra-index-url https://download.pytorch.org/whl/cu130
+--extra-index-url https://pypi.nvidia.com
+torch==2.10.0
+torchvision==0.25.0
+lerobot[pi]==0.5.1
+transformers==5.3.0
+numpy
+scipy
+opencv-python-headless
+pillow
+av
+fastapi
+uvicorn
+pydantic
+tensorrt-cu13
+onnx
+onnxscript
+python-can
+tyro
+crcmod
+mujoco
+pyyaml
+dm-env
+mcap
+mcap-ros2-support
+packaging

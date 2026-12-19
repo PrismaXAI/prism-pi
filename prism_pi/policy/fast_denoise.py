@@ -41,6 +41,60 @@ def drop_lm_heads(policy, log=print):
     log(f"[fast_denoise] dropped the unused LM heads ({freed / 1e6:.0f}M free-standing parameters)")
 
 
+@contextlib.contextmanager
+def _lean_load():
+    """Unified-memory machines (RTX Spark / DGX Spark class): CPU and GPU share one pool, and the stock load peaks above
+    32 GB, so it OOMs a 32 GB laptop. Two changes, neither of which alters a loaded weight:
+      - random initialisation is skipped. LeRobot builds the Gemma / SigLIP stacks twice in fp32 (~24 GB) and fills them
+        with random numbers the checkpoint then overwrites; untouched pages are never committed.
+      - load_file returns tensors backed by a read-only mapping of the file instead of a 16.6 GB copy in anonymous RAM.
+    Only used when the GPU is integrated; discrete GPUs keep the stock path."""
+    import ctypes
+    import json
+    import mmap
+    import struct
+    import warnings
+
+    import safetensors.torch as st
+    import transformers.initialization as hf_init
+    # give every freed tensor >= 1 MB straight back to the system (glibc otherwise raises this threshold to 32 MB as it goes
+    # and keeps ~4 GB of the host copy after the model has moved to the GPU)
+    ctypes.CDLL("libc.so.6").mallopt(-3, 1 << 20)   # M_MMAP_THRESHOLD
+    real = st.load_file
+    # only the RANDOM initialisers: zeros_ / ones_ / copy_ also fill buffers the checkpoint does not hold (rotary tables)
+    rand = ("normal_", "uniform_", "trunc_normal_", "xavier_normal_", "xavier_uniform_", "kaiming_normal_", "kaiming_uniform_",
+            "lecun_normal_", "orthogonal_")
+    saved = [(mod, n, getattr(mod, n)) for mod in (torch.nn.init, hf_init) for n in rand if hasattr(mod, n)]
+    types = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16, "F64": torch.float64,
+             "I64": torch.int64, "I32": torch.int32, "U8": torch.uint8, "BOOL": torch.bool}
+
+    def load_file(filename, device="cpu"):
+        with open(filename, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(n))
+            buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        header.pop("__metadata__", None)
+        out = {}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # "buffer is not writable": the tensors are only copied from
+            for k, v in header.items():
+                a, b = v["data_offsets"]
+                dt = types[v["dtype"]]
+                out[k] = (torch.frombuffer(buf, dtype=dt, count=(b - a) // dt.itemsize, offset=8 + n + a) if b > a
+                          else torch.empty(0, dtype=dt)).reshape(v["shape"])
+        return out
+
+    st.load_file = load_file
+    for mod, n, _ in saved:
+        setattr(mod, n, lambda tensor, *a, **k: tensor)
+    try:
+        yield
+    finally:
+        st.load_file = real
+        for mod, n, f in saved:
+            setattr(mod, n, f)
+
+
 def load_policy_on_host(ckpt: str, bf16: bool = True, log=print):
     """PI05Policy.from_pretrained with the model built, filled and (bf16=True) cast in HOST RAM, LM heads dropped;
     returned on the CPU, in eval mode: move it with .to("cuda") once the GPU holds nothing it would collide with.
@@ -55,7 +109,9 @@ def load_policy_on_host(ckpt: str, bf16: bool = True, log=print):
     cfg.device = "cpu"
     if bf16:
         cfg.dtype = "bfloat16"
-    policy = PI05Policy.from_pretrained(ckpt, config=cfg)
+    integrated = torch.cuda.is_available() and torch.cuda.get_device_properties(0).is_integrated
+    with _lean_load() if integrated else contextlib.nullcontext():
+        policy = PI05Policy.from_pretrained(ckpt, config=cfg)
     policy.config.device, policy.config.dtype = saved_device, saved_dtype   # as saved: the processors read config.device
     drop_lm_heads(policy, log)
     if bf16:

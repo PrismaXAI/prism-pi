@@ -45,6 +45,9 @@ def _key(pwe, precision: str) -> str:
 def workspace_bytes(cap: int) -> int:
     """TensorRT builder workspace: the cap, or what the GPU has free minus 1 GiB, whichever is smaller (never under 1 GiB)."""
     free, _ = torch.cuda.mem_get_info()
+    if torch.cuda.get_device_properties(0).is_integrated:   # unified memory: "free" excludes the reclaimable page cache
+        with open("/proc/meminfo") as f:
+            free = next(int(l.split()[1]) * 1024 for l in f if l.startswith("MemAvailable"))
     return int(max(1 << 30, min(cap, free - (1 << 30))))
 
 
