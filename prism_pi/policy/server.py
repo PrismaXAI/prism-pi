@@ -102,6 +102,10 @@ class PolicyHost:
             self.policy.config.rtc_config = RTCConfig(enabled=True, execution_horizon=16)   # no leftover -> plain denoising
             self.policy.init_rtc_processor()
             plans = self._build_engines(log)     # export / build whatever plan is missing while the GPU is still empty
+            if torch.cuda.get_device_properties(0).is_integrated:
+                # unified memory: the GPU's first read of the loaded weights crawls (0.1-0.6 GB/s with a CPU core spinning, 45 s in
+                # all on an RTX Spark); a fresh CPU copy of each tensor right before its transfer does not (5 GB/s)
+                self.policy._apply(lambda t: t.clone().to("cuda"))
             self.policy.to("cuda")
             self.pre, self.post = make_pre_post_processors(self.policy.config, ckpt)
             self._prep = self._prep_gpu   # lerobot's prepare_observation_for_inference converts images on the CPU: 52 ms for 3 frames
@@ -190,7 +194,7 @@ class PolicyHost:
                 print(f"[policy_server] {'TensorRT' if type(eng).__name__.startswith('TRT') else type(eng).__name__} {stage} ON (parity max |Δ| {d:.4f} rad, mean over 3 obs)", flush=True)
             else:
                 print(f"[policy_server] TensorRT {stage} OFF: parity max |Δ| {d:.4f} rad", flush=True)
-        if OFFLOAD_REPLACED:
+        if OFFLOAD_REPLACED and not torch.cuda.get_device_properties(0).is_integrated:   # unified memory: "host RAM" is the same pool
             self._offload_replaced()
         self.meta["n_infer"] = 0
         self.meta["load_s"] = round(time.time() - t0, 1)
@@ -264,6 +268,10 @@ class PolicyHost:
         for mods in off.values():
             for mod in mods:
                 mod.to("cpu")
+        # LeRobot's _preprocess_images resizes the camera images on the device of the model's FIRST parameter, a SigLIP weight:
+        # parked, it moved that work to the CPU (53 ms per inference on an RTX Spark, 0.2 ms on the GPU). Keep that one (1.4 MB).
+        first = next(self.policy.parameters())
+        first.data = first.data.to("cuda")
         self.fast.offloaded = off
         import gc
         gc.collect()

@@ -49,7 +49,6 @@ def _lean_load():
         with random numbers the checkpoint then overwrites; untouched pages are never committed.
       - load_file returns tensors backed by a read-only mapping of the file instead of a 16.6 GB copy in anonymous RAM.
     Only used when the GPU is integrated; discrete GPUs keep the stock path."""
-    import ctypes
     import json
     import mmap
     import struct
@@ -57,9 +56,6 @@ def _lean_load():
 
     import safetensors.torch as st
     import transformers.initialization as hf_init
-    # give every freed tensor >= 1 MB straight back to the system (glibc otherwise raises this threshold to 32 MB as it goes
-    # and keeps ~4 GB of the host copy after the model has moved to the GPU)
-    ctypes.CDLL("libc.so.6").mallopt(-3, 1 << 20)   # M_MMAP_THRESHOLD
     real = st.load_file
     # only the RANDOM initialisers: zeros_ / ones_ / copy_ also fill buffers the checkpoint does not hold (rotary tables)
     rand = ("normal_", "uniform_", "trunc_normal_", "xavier_normal_", "xavier_uniform_", "kaiming_normal_", "kaiming_uniform_",

@@ -38,8 +38,8 @@ class GpuSampler(threading.Thread):
 
 
 def run(a):
+    from prism_pi.policy import server   # before torch: the package sets an allocator option that torch reads when it loads
     import torch
-    from prism_pi.policy import server
     d = np.load(a.obs); frames, states = d["frames"], d["state"]; N = len(states)
     if a.exact_rope:        # diagnostic: undo the bf16 rounding of the rotary frequency tables (policy.to(bfloat16) casts those buffers too)
         from prism_pi.policy import fast_denoise as fd
