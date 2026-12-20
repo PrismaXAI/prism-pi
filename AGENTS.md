@@ -18,6 +18,11 @@ The rollout stack we use to run pi0.5 (LeRobot) checkpoints on a bimanual
 The companion repository `yamulator` simulates the same station and runs the same control code; use it to
 evaluate a checkpoint or an executor change before a live run. This repository does not depend on it.
 
+**On an ARM machine (RTX Spark, DGX Spark, Jetson Thor; `uname -m` prints `aarch64`) use the `rtx-spark-support` branch**
+and read "ARM machines" below before Setup: `git fetch origin && git switch rtx-spark-support`. Unless
+`requirements-aarch64.txt` exists in your checkout you are on a branch without ARM support: the install fails there, and
+loading a checkpoint can exhaust the machine's memory and take the user's session down with it.
+
 Modules are run as `python -m prism_pi.<...>` from the repository root (no install step; the root is the
 working directory for everything, and run-time state and outputs are written there).
 
@@ -36,7 +41,8 @@ This software moves two robot arms. For an agent:
    or supported first.
 4. Safe at any time (no CAN traffic): the policy server and its client, the web UI itself, a UI session with
    `"dry": true`, `-m prism_pi.control.offline_test`, `-m prism_pi.rollout_to_lerobot`, `tools/run_stats.py`,
-   `tools/rec_tools.py`, `tools/make_ckpt_shim.py`.
+   `tools/rec_tools.py`, `tools/make_ckpt_shim.py`; on `rtx-spark-support` also `tools/bench_precision.py` and
+   `tools/build_trt_plan.py`.
 5. The E-STOP (red bar in the UI, or `curl -X POST localhost:8080/estop`) kills the control processes, sends
    motor-off to both buses and writes the latch file `ESTOP`. Do not delete the latch yourself to get a run
    going: the user clears it with "Reset latch" after checking the rig. It is a software stop; the user should
@@ -50,13 +56,13 @@ This software moves two robot arms. For an agent:
 
 1. The rig: two YAM arms with linear 4310 grippers, one USB-CAN adapter per arm (socketcan, 1 Mbit/s), three
    UVC cameras (overhead "high", left wrist, right wrist) that deliver 1920x1200 MJPEG; `sudo` for `ip link`.
-2. A Linux x86_64 machine with an NVIDIA GPU with 16 GB or more (tested on an RTX 5090 laptop, 24 GB, also with
-   the free memory capped at 15.5 GiB to stand in for an RTX 5070 Ti). The server needs about 7 GiB of GPU memory
-   in steady state and peaks at about 11 GiB while loading: bf16 weights, the two unused LM heads dropped, the
-   PyTorch twins of the TensorRT stages parked in host RAM (`YAM_OFFLOAD_REPLACED=0` keeps them on the GPU, about
-   4.5 GiB more). The model is built and cast in host RAM first, so the load needs about 24 GB of free host RAM.
-   Loading the model OUTSIDE the server (`--server off`, the simulator's local runner) still puts the fp32 model on
-   the GPU, about 16 GB: on a 16 GB card always go through the server.
+2. A Linux x86_64 machine (for ARM see "ARM machines" below) with an NVIDIA GPU with 16 GB or more (tested on an RTX
+   5090 laptop, 24 GB, also with the free memory capped at 15.5 GiB to stand in for an RTX 5070 Ti). The server needs
+   about 7 GiB of GPU memory in steady state and peaks at about 11 GiB while loading: bf16 weights, the two unused LM
+   heads dropped, the PyTorch twins of the TensorRT stages parked in host RAM (`YAM_OFFLOAD_REPLACED=0` keeps them on
+   the GPU, about 4.5 GiB more). The model is built and cast in host RAM first, so the load needs about 24 GB of free
+   host RAM. Loading the model OUTSIDE the server (`--server off`, the simulator's local runner) still puts the fp32
+   model on the GPU, about 16 GB: on a 16 GB card always go through the server.
 3. `ffmpeg`, `v4l2` devices under `/dev/v4l/by-path`, `git`, [`uv`](https://docs.astral.sh/uv/).
 4. A pi0.5 checkpoint in LeRobot format whose training data follows the conventions in "Checkpoint and rig
    conventions". No checkpoint ships with this repository: ask the user where theirs is and which task strings
@@ -66,6 +72,74 @@ This software moves two robot arms. For an agent:
 
 Steps 1-5 of Setup need no robot and are the right first milestone.
 
+## ARM machines (RTX Spark, DGX Spark, Jetson Thor)
+
+ARM support lives on the `rtx-spark-support` branch. What has been run, and where:
+
+| machine | status |
+|---|---|
+| RTX Spark laptop (N1X, 5120 cores, 32 GB, compute capability 12.1) | Setup 1-5, every precision mode and the i2rt import check. **Not** the web UI, the executor or the arms |
+| DGX Spark (same compute capability, 128 GB) | untested; expected to behave like the RTX Spark with more memory |
+| Jetson Thor (compute capability 11.0) | untested; the pinned PyTorch wheel contains `sm_110` kernels, nothing else is known |
+
+On an untested machine treat every step as unverified, go one at a time, and report what you find. Check first:
+
+    uname -m; nvidia-smi; free -g; /usr/local/cuda/bin/nvcc --version
+    .venv/bin/python -c "import torch; p = torch.cuda.get_device_properties(0); print(torch.cuda.get_device_capability(0), torch.cuda.get_arch_list(), 'integrated:', p.is_integrated)"    # after the install
+
+`integrated: 1` means that CPU and GPU share one memory pool. The code switches to its unified-memory path on exactly
+that flag; ARM machines with a discrete GPU need the ARM packages below but keep the standard loading path.
+
+**Install.** Use the ARM files in place of the two in Setup 1. They pin the same versions with CUDA 13 builds, because
+TensorRT 11.3 has no CUDA 12 wheel for aarch64:
+
+    uv venv --python 3.12 .venv
+    UV_HTTP_TIMEOUT=900 uv pip install --python .venv/bin/python -r requirements-aarch64.txt -c constraints-aarch64.txt --index-strategy unsafe-best-match
+
+- `evdev` is compiled from source (needs `gcc` and the kernel headers). `torchcodec` has no ARM wheel and is left out.
+- PyTorch 2.10 warns that it supports compute capability up to 12.0 only. On the RTX Spark (12.1) the warning is harmless:
+  fp32 actions on the GPU matched the CPU to 2e-6 rad (two observations). That says nothing about another GPU: repeat the check there.
+- Jetson: JetPack brings its own CUDA and TensorRT. Do not replace or upgrade system packages to make the pins fit
+  without asking the user.
+
+**Memory is the main risk.** Host RAM and GPU memory are the same pool, so "host RAM" and "GPU memory" figures elsewhere
+in this file add up instead of being separate budgets. With 32 GB:
+
+- Run one model at a time, and close other large programs first. An out-of-memory kill can end the terminal and the
+  agent session that started the process, so start model loads in their own scope:
+  `systemd-run --user --scope -p OOMPolicy=continue <command>`.
+- Judge by `MemAvailable` in `/proc/meminfo`. `gpu_used_gib` in `client info` and `nvidia-smi` count the disk cache as used.
+- Nothing is parked in host RAM (`YAM_OFFLOAD_REPLACED` is ignored): it would free nothing.
+
+**TensorRT engines.** `--export --build` in one process runs out of memory, so export first and build separately:
+
+    HF_HUB_OFFLINE=1 .venv/bin/python -m prism_pi.policy.trt_prefix --ckpt ckpt/fruits_004000 --export --precision fp16
+    HF_HUB_OFFLINE=1 .venv/bin/python -m prism_pi.policy.trt_expert --ckpt ckpt/fruits_004000 --export --precision fp16
+    .venv/bin/python tools/build_trt_plan.py trt_cache/*.onnx
+
+The server still parity-checks every engine when it loads. Plans are specific to a GPU: do not copy them between machines.
+
+**FP8** (the experimental path described in Setup 5) runs on the RTX Spark with `nvcc` 13.4. On Jetson Thor it is unverified:
+the kernels were written for and measured on compute capability 12.x.
+
+**Performance on the RTX Spark laptop** (`tools/bench_precision.py`, RTC on, median of 100; errors are the per-chunk maximum
+over the arm joints against fp32 on 40 held-out observations, where two noise seeds differ by 0.39 rad):
+
+| configuration | latency | error, median / 90th percentile / worst |
+|---|---|---|
+| PyTorch only (bf16) | 223 ms | 0.009 / 0.022 / 0.115 rad |
+| default (vision bf16, prefix fp16, PyTorch expert) | 154 ms | 0.007 / 0.012 / 0.056 rad |
+| vision, prefix and expert all bf16 | 140 ms | 0.009 / 0.018 / 0.097 rad |
+| vision, prefix and expert all fp16 | 129 ms | 0.005 / 0.011 / 0.064 rad |
+| FP8 prefix and expert, vision fp16 | 83 ms | 0.027 / 0.061 / 0.475 rad |
+
+bf16 runs at the full fp16 rate on this GPU, so fp16 gains little; FP8 is what makes the difference. Its errors are larger:
+evaluate it in `yamulator` before a live run. The GPU is capped at about 70 W and no tool on Linux raises that. Loading
+takes about 30 s once the engines are built.
+
+**Robot side.** The UI needs `ffmpeg`, and neither the CAN adapters nor the cameras have been tried on an ARM machine. Start at
+rung 1 of the verification ladder. The safety rules apply unchanged.
+
 ## Setup
 
 ### 1. Environment
@@ -74,8 +148,9 @@ Steps 1-5 of Setup need no robot and are the right first milestone.
     uv pip install --python .venv/bin/python -r requirements.txt -c constraints.txt
 
 About 15 GB installed (torch 2.10.0 with CUDA 12.8, lerobot 0.5.1, transformers 5.3.0, TensorRT 11).
-`constraints.txt` pins every package to the validated versions; always pass it. Other LeRobot versions reject the
-checkpoint config or change preprocessing. Do not reuse a training environment and do not "upgrade to latest".
+On ARM use the `-aarch64` files instead (see "ARM machines"). `constraints.txt` pins every package to the validated
+versions; always pass it. Other LeRobot versions reject the checkpoint config or change preprocessing. Do not reuse a
+training environment and do not "upgrade to latest".
 
 ### 2. i2rt SDK
 
@@ -130,8 +205,9 @@ run as TensorRT engines; without any of them everything still works, slower.
 | prefix (Gemma, fills the KV cache) | `trt_prefix.py` | one-time export per checkpoint, below (about 1 min, 7 GB of disk) | `YAM_TRT_PREFIX=0`; `YAM_TRT_PREFIX_PRECISION=fp16` (default) or `bf16` (`mxfp8`: see the FP8 path below) |
 | action expert (the 10 flow-matching steps) | `trt_expert.py` | one-time export per checkpoint, below (under 1 min, 1.6 GB) | **opt-in**: `YAM_TRT_EXPERT=1`; `YAM_TRT_EXPERT_PRECISION=fp16` (default) or `bf16` (`mxfp8`: see the FP8 path below) |
 
-Exports (stop the server first, they need the VRAM; each precision is its own export; the tools build the model in
-host RAM and need about 7 GiB of GPU memory plus the TensorRT builder's workspace, which is capped at what is free):
+Exports (on unified-memory ARM machines export and build separately, see "ARM machines"; stop the server first, they
+need the VRAM; each precision is its own export; the tools build the model in host RAM and need about 7 GiB of GPU
+memory plus the TensorRT builder's workspace, which is capped at what is free):
 
     HF_HUB_OFFLINE=1 .venv/bin/python -m prism_pi.policy.trt_prefix --ckpt ckpt/fruits_004000 --export --build --check
     HF_HUB_OFFLINE=1 .venv/bin/python -m prism_pi.policy.trt_expert --ckpt ckpt/fruits_004000 --export --build --check
@@ -330,7 +406,7 @@ Rig geometry matters as much as software. What we measured, in the simulator and
 | `prism_pi/rollout_to_lerobot.py` | rollout + frame recording -> LeRobot dataset |
 | `prism_pi/paths.py` | every file location (config, e-stop latch, state files, outputs) in one place |
 | `config/` | `rig_mapping.example.json`, `checkpoints.example.json`, `sag_table.example.json`; your copies without `.example` live next to them |
-| `tools/` | `identify_arms.py`, `calibrate_gripper.py`, `probe_tip_height.py` (kinematic zero check with a ruler), `probe_cam_latency.py`, `replay_dataset_actions.py` (open-loop convention check), `make_ckpt_shim.py`, `run_stats.py`, `rec_tools.py` |
+| `tools/` | `identify_arms.py`, `calibrate_gripper.py`, `probe_tip_height.py` (kinematic zero check with a ruler), `probe_cam_latency.py`, `replay_dataset_actions.py` (open-loop convention check), `make_ckpt_shim.py`, `run_stats.py`, `rec_tools.py`; only on the `rtx-spark-support` branch: `build_trt_plan.py` (TensorRT plan from an exported ONNX without loading the model), `bench_precision.py` (latency and error against fp32 of one precision configuration) |
 | `assets/yam/yam.urdf` | arm kinematics for the FK-based limits |
 | `rig_up.sh`, `patches/` | station start-up; optional patch for the i2rt SDK |
 
@@ -360,6 +436,8 @@ Not tracked (see `.gitignore`): `.venv/`, `i2rt/`, `config/*.json` other than th
   calibration (Setup 7), or power-cycle the arm with the gripper fully open.
 - **"Failed to communicate with motor N" / chain dead mid-run**: wiring at the arm's distal joints or a faulted
   motor; the executor stops commanding and the arm goes limp. Power-cycle the arm and its adapter, `./rig_up.sh`.
+- **Process killed, or the whole terminal gone, while loading or exporting (ARM)**: the shared memory pool ran out
+  (`journalctl -k | grep -i oom`). See "ARM machines".
 - **CUDA out of memory**: two processes hold a model. Use `--server on` everywhere or stop the server. On a 16 GB
   card only the server fits (see "What you need"); a local load (`--server off`) does not.
 - **Policy reaches but closes beside or above the object, or hesitates**: tokenizer, then camera framing against
