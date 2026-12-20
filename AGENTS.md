@@ -138,12 +138,26 @@ over the arm joints against fp32 on 40 held-out observations, where two noise se
 | the same with the `mxfp8_attn16` prefix | 86 ms | 0.023 / 0.055 / 0.243 rad |
 
 bf16 runs at the full fp16 rate on this GPU, so fp16 gains little; FP8 is what makes the difference. Its errors are larger:
-evaluate it in `yamulator` before a live run. The GPU is capped at about 70 W and no tool on Linux raises that. Loading
+evaluate it in `yamulator` before a live run. The GPU draws at most about 70 W and no tool on Linux raises that. Loading
 takes about 30 s once the engines are built.
 
-These are short runs. After a few minutes of back-to-back inference the laptop fell to about 27 W and 1.3 GHz (FP8: 82 -> 112 ms)
-at a GPU temperature of only 64 C, with the driver reporting thermal slowdown. Watch `nvidia-smi` when benchmarking and alternate
-the configurations you compare. Whether a long session at the robot's pace (GPU mostly idle) triggers it is untested.
+These are short runs. **RTX Spark laptops can have complicated power limits.** CPU and GPU share one limit, and the laptop's own
+firmware may lower it under sustained load, depending on model, cooling, thermal profile and possibly the charger. A slowdown after
+a few minutes is therefore not necessarily a fault of the GPU, the driver or this code. On the one laptop we tested, the firmware
+stepped the limit down from 80 W by about 3 W per minute under nonstop load and raised it again when idle, while the chip itself got
+cooler (so it probably follows the case temperature). Where it stopped depended on the laptop's thermal profile:
+
+| thermal profile | chip limit after long load | GPU | FP8 inference, nonstop |
+|---|---|---|---|
+| automatic (what Linux got by default) | 45 W | about 25 W, 1.2 GHz | about 112 ms |
+| performance (faster fan) | 65 W | about 43 W, 1.7 GHz | 92 ms |
+
+- Expect other numbers on other laptops. When benchmarking, run for several minutes, and alternate the configurations you compare.
+- The thermal profile may be out of reach from Linux: on our laptop the desktop's power mode did not change it, the vendor's kernel
+  driver exists for x86 only, and it took a firmware call as root. Ask the user before changing anything of that kind.
+- At the robot's pace (one request every 0.83 s, about 15 W on the GPU) FP8 held 86 ms for the 2.5 minutes tested.
+- Do not diagnose this from `nvidia-smi`: its thermal and power slowdown counters only count uptime on driver 620.85.
+- Closing the lid suspends a laptop by default. A suspend during inference left the NVIDIA driver hung until a reboot.
 
 **Robot side.** The UI needs `ffmpeg`, and neither the CAN adapters nor the cameras have been tried on an ARM machine. Start at
 rung 1 of the verification ladder. The safety rules apply unchanged.
