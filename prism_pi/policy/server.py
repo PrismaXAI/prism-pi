@@ -98,6 +98,7 @@ class PolicyHost:
             from prism_pi.policy import fast_denoise
             # bf16 WEIGHTS (not just autocast): -27 ms per inference (189 -> 163 ms), max |Δ| 0.003 rad (2026-09-21).
             # Built, filled and cast in host RAM with the unused LM heads dropped: the fp32 model never reaches the GPU.
+            self.wait_gpu = fast_denoise.GpuWait()
             self.policy = fast_denoise.load_policy_on_host(ckpt, bf16=(dtype == "bf16"), log=log)
             from lerobot.policies.rtc.configuration_rtc import RTCConfig
             self.policy.config.rtc_config = RTCConfig(enabled=True, execution_horizon=16)   # no leftover -> plain denoising
@@ -299,6 +300,7 @@ class PolicyHost:
         if self.policy is None:
             raise RuntimeError("no checkpoint loaded")
         t0 = time.perf_counter()
+        self.wait_gpu.pin()
         with self.lock:
             if seed is not None:
                 torch.manual_seed(int(seed)); torch.cuda.manual_seed_all(int(seed))
@@ -327,7 +329,7 @@ class PolicyHost:
                 kw["num_steps"] = int(num_steps)
             with torch.autocast("cuda", dtype=torch.bfloat16) if self.autocast else nullcontext():
                 norm = self.policy.predict_action_chunk(batch, **kw)     # (K, 50, 14) normalized
-            torch.cuda.synchronize(); t3 = time.perf_counter()
+            self.wait_gpu(); t3 = time.perf_counter()
             chunks = self.post(norm.float()).float().cpu().numpy()      # absolute actions
             if check_finite and not np.isfinite(chunks).all():
                 # never hand NaN/Inf targets to a controller: the request fails (the executor parks on a failed inference)

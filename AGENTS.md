@@ -156,6 +156,10 @@ cooler (so it probably follows the case temperature). Where it stopped depended 
 - The thermal profile may be out of reach from Linux: on our laptop the desktop's power mode did not change it, the vendor's kernel
   driver exists for x86 only, and it took a firmware call as root. Ask the user before changing anything of that kind.
 - At the robot's pace (one request every 0.83 s, about 15 W on the GPU) FP8 held 86 ms for the 2.5 minutes tested.
+- A CPU core that spins while waiting for the GPU costs about 8 W of the shared limit. With the FP8 prefix and expert the server
+  therefore sleeps through most of the wait (`GpuWait` in `fast_denoise.py`; shared-memory GPUs only): at the 65 W limit 93.7 -> 90.5 ms,
+  with 12 instead of 94 ms of CPU time per inference. The other configurations still spin, inside LeRobot's per-step RTC code. Creating
+  a small tensor on the GPU from Python data (`torch.tensor(..., device="cuda")`) in the inference path is such a wait too.
 - Do not diagnose this from `nvidia-smi`: its thermal and power slowdown counters only count uptime on driver 620.85.
 - Closing the lid suspends a laptop by default. A suspend during inference left the NVIDIA driver hung until a reboot.
 

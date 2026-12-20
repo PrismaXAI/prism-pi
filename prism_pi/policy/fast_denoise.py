@@ -13,6 +13,7 @@ grad), so no autograd through the network is needed; parameters are set to requi
 Verified 2026-09-21: max |Δ| vs eager 0 rad (same seed), step 8.6 -> ~1.7 ms.
 """
 import contextlib
+import os
 import time as _time
 
 import torch
@@ -115,6 +116,44 @@ def load_policy_on_host(ckpt: str, bf16: bool = True, log=print):
     return policy.eval()
 
 
+class GpuWait:
+    """Wait for the GPU at the end of an inference without wasting the power limit that CPU and GPU share on an integrated GPU.
+
+    torch.cuda.synchronize() spins a CPU core at full clock (about 8 W on an RTX Spark). Here the thread sleeps between polls and
+    spins only for the last SPIN seconds of the previous wait's duration, because a core that just slept runs the code after the
+    wait several ms slower. For the same reason the thread stays on the fast cores: once it sleeps, the scheduler moves it to a
+    slow one. (CUDA's own blocking wait costs about 20 ms per inference.) Discrete GPUs: plain synchronize, no pinning."""
+    SPIN = 5e-3
+
+    def __init__(self):
+        self.last = 0.0
+        self.integrated = bool(torch.cuda.get_device_properties(0).is_integrated)
+        self.fast_cores = self._fast_cores() if self.integrated else set()
+
+    @staticmethod
+    def _fast_cores():
+        try:
+            cap = {c: int(open(f"/sys/devices/system/cpu/cpu{c}/cpu_capacity").read()) for c in os.sched_getaffinity(0)}
+        except (OSError, ValueError):
+            return set()
+        return {c for c in cap if cap[c] == max(cap.values())} if len(set(cap.values())) > 1 else set()
+
+    def pin(self):
+        """Keep the calling thread on the fast cores (of those it was allowed to use when the model was loaded)."""
+        if self.fast_cores and os.sched_getaffinity(0) != self.fast_cores:
+            os.sched_setaffinity(0, self.fast_cores)
+
+    def __call__(self):
+        if not self.integrated:
+            torch.cuda.synchronize(); return
+        t0 = _time.perf_counter()
+        ev = torch.cuda.Event(); ev.record()
+        while _time.perf_counter() - t0 < self.last - self.SPIN and not ev.query():
+            _time.sleep(1e-4)
+        torch.cuda.synchronize()
+        self.last = _time.perf_counter() - t0
+
+
 @contextlib.contextmanager
 def _const_tensors():
     """embed_suffix builds its attention-mask constant with torch.tensor(<python list>) -> a synchronous H2D copy,
@@ -166,6 +205,13 @@ class GraphedDenoiser:
             torch.cuda.synchronize()
             print(f"[fast_denoise] {stage}: PyTorch weights back on the GPU ({why}, {_time.perf_counter() - t0:.1f} s)", flush=True)
 
+    def _const(self, key, make):
+        """Small constant tensors kept on the GPU (read-only: they are shared between inferences)."""
+        c = self.__dict__.setdefault("_consts", {})
+        if key not in c:
+            c[key] = make()
+        return c[key]
+
     def embed_prefix(self, images, img_masks, tokens, masks):
         """PI05FlowMatching.embed_prefix with the image loop replaced by one batched TensorRT call."""
         m = self.m
@@ -187,7 +233,8 @@ class GraphedDenoiser:
         lang = lang * math.sqrt(lang.shape[-1])
         embs.append(lang.to(embs[0].dtype)); pad_masks.append(masks); att += [0] * lang.shape[1]
         embs = torch.cat(embs, dim=1); pad_masks = torch.cat(pad_masks, dim=1)
-        att = torch.tensor(att, dtype=torch.bool, device=pad_masks.device)[None, :].expand(pad_masks.shape[0], -1)
+        # cached on the GPU: creating it here is a blocking copy, i.e. a CPU core spinning until the vision engine is done
+        att = self._const(("att", len(att)), lambda: torch.tensor(att, dtype=torch.bool, device=pad_masks.device))[None, :].expand(pad_masks.shape[0], -1)
         return embs, pad_masks, att
 
     # ---- static buffers + capture ----
@@ -279,7 +326,8 @@ class GraphedDenoiser:
                 S_, A_ = noise.shape[1], noise.shape[2]
                 prev = torch.zeros(S_, A_, device=device)
                 prev[: left.shape[1], : left.shape[2]] = left[0, :S_, :A_]
-                w = rp.get_prefix_weights(kwargs.get("inference_delay"), eh, S_).to(device)
+                delay = kwargs.get("inference_delay")           # cached for the same reason as att: a copy here waits for the prefix
+                w = self._const(("w", int(delay), int(eh), S_), lambda: rp.get_prefix_weights(delay, eh, S_).to(device))
                 mg = float(rp.rtc_config.max_guidance_weight)
             try:
                 return self.trt_expert.sample(noise, num_steps, prev, w, mg)
