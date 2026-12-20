@@ -212,6 +212,17 @@ class GraphedDenoiser:
             c[key] = make()
         return c[key]
 
+    def _rtc_inputs(self, x, left, kwargs):
+        """RTC guidance inputs on the GPU without a blocking copy: previous chunk zero-padded to x's shape, prefix weights (S,)."""
+        rp = self.m.rtc_processor
+        left = left if left.dim() == 3 else left.unsqueeze(0)
+        eh = kwargs.get("execution_horizon")
+        eh = min(rp.rtc_config.execution_horizon if eh is None else eh, left.shape[1])
+        delay, S, A = kwargs.get("inference_delay"), x.shape[1], x.shape[2]
+        prev = torch.zeros(x.shape[0], S, A, device=x.device)
+        prev[:, : left.shape[1], : left.shape[2]] = left[:, :S, :A]
+        return prev, self._const(("w", int(delay), int(eh), S), lambda: rp.get_prefix_weights(delay, eh, S).to(x.device))
+
     def embed_prefix(self, images, img_masks, tokens, masks):
         """PI05FlowMatching.embed_prefix with the image loop replaced by one batched TensorRT call."""
         m = self.m
@@ -319,16 +330,8 @@ class GraphedDenoiser:
             left = kwargs.get("prev_chunk_left_over")
             if m._rtc_enabled() and left is not None:
                 rp = m.rtc_processor
-                left = left if left.dim() == 3 else left.unsqueeze(0)
-                eh = kwargs.get("execution_horizon")
-                eh = rp.rtc_config.execution_horizon if eh is None else eh
-                eh = min(eh, left.shape[1])
-                S_, A_ = noise.shape[1], noise.shape[2]
-                prev = torch.zeros(S_, A_, device=device)
-                prev[: left.shape[1], : left.shape[2]] = left[0, :S_, :A_]
-                delay = kwargs.get("inference_delay")           # cached for the same reason as att: a copy here waits for the prefix
-                w = self._const(("w", int(delay), int(eh), S_), lambda: rp.get_prefix_weights(delay, eh, S_).to(device))
-                mg = float(rp.rtc_config.max_guidance_weight)
+                prev, w = self._rtc_inputs(noise, left, kwargs)
+                prev = prev[0]; mg = float(rp.rtc_config.max_guidance_weight)
             try:
                 return self.trt_expert.sample(noise, num_steps, prev, w, mg)
             except Exception as e:   # never fail an inference over an engine
@@ -352,8 +355,20 @@ class GraphedDenoiser:
                 self.ok = False
                 use_graph = False
 
+        left = kwargs.get("prev_chunk_left_over")
+        debug_rtc = m._rtc_enabled() and m.rtc_processor.is_debug_enabled()      # records every step: LeRobot's own code
+        guided = m._rtc_enabled() and left is not None and not debug_rtc
+        if guided:          # LeRobot uploads weights and padding at every step, each time waiting for the GPU with a spinning core
+            from prism_pi.policy.mx_expert import MXExpert
+            prev, w = self._rtc_inputs(noise, left, kwargs); mg = float(m.rtc_processor.rtc_config.max_guidance_weight)
+        # The launches of about three TensorRT expert steps fill the GPU's command queue, and the next launch then spins a CPU core
+        # until there is room. Where that costs GPU power (see GpuWait), stay two steps ahead of the GPU and sleep instead.
+        done = [torch.cuda.Event() for _ in range(num_steps)] if torch.cuda.get_device_properties(0).is_integrated else None
         dt = -1.0 / num_steps
         for step in range(num_steps):
+            if done and step >= 2:
+                while not done[step - 2].query():
+                    _time.sleep(1e-4)
             time = 1.0 + step * dt
             if use_trt_expert:
                 def denoise_step_partial_call(input_x_t, _t=time):
@@ -368,13 +383,19 @@ class GraphedDenoiser:
                     return m.denoise_step(prefix_pad_masks=prefix_pad_masks, past_key_values=past_key_values,
                                           x_t=input_x_t, timestep=current_timestep)
 
-            if m._rtc_enabled():
+            if debug_rtc:
                 v_t = m.rtc_processor.denoise_step(
-                    x_t=x_t, prev_chunk_left_over=kwargs.get("prev_chunk_left_over"), inference_delay=kwargs.get("inference_delay"),
+                    x_t=x_t, prev_chunk_left_over=left, inference_delay=kwargs.get("inference_delay"),
                     time=time, original_denoise_step_partial=denoise_step_partial_call, execution_horizon=kwargs.get("execution_horizon"))
             else:
                 v_t = denoise_step_partial_call(x_t)
+                if guided:
+                    # RTCProcessor.denoise_step in closed form: its autograd correction d(x1)/d(x_t) applied to err is err itself
+                    err = (prev - (x_t - time * v_t)) * w[None, :, None]
+                    v_t = v_t - MXExpert._guidance_weight(time, mg) * err
             x_t = x_t + dt * v_t
+            if done:
+                done[step].record()
         return x_t
 
 
