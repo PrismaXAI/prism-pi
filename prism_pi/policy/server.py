@@ -264,6 +264,10 @@ class PolicyHost:
         for mods in off.values():
             for mod in mods:
                 mod.to("cpu")
+        # LeRobot's _preprocess_images resizes the camera images on the device of the model's FIRST parameter, a SigLIP weight:
+        # parked, it moved that work to the CPU (53 ms per inference on an RTX Spark, 0.2 ms on the GPU). Keep that one (1.4 MB).
+        first = next(self.policy.parameters())
+        first.data = first.data.to("cuda")
         self.fast.offloaded = off
         import gc
         gc.collect()
