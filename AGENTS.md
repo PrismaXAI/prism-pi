@@ -108,8 +108,11 @@ in this file add up instead of being separate budgets. With 32 GB:
 - Run one model at a time, and close other large programs first. An out-of-memory kill can end the terminal and the
   agent session that started the process, so start model loads in their own scope:
   `systemd-run --user --scope -p OOMPolicy=continue <command>`.
-- Judge by `MemAvailable` in `/proc/meminfo`. `gpu_used_gib` in `client info` and `nvidia-smi` count the disk cache as used.
+- Judge by `MemAvailable` in `/proc/meminfo`, less the driver's pool (below). `gpu_used_gib` in `client info` and `nvidia-smi` count the disk cache as used.
 - Nothing is parked in host RAM (`YAM_OFFLOAD_REPLACED` is ignored): it would free nothing.
+- The NVIDIA driver keeps freed GPU memory in a pool after a process exits (up to 13 GB seen). New GPU allocations reuse it, CPU
+  allocations do not: the system swaps instead, so a second model load can run short. `free` shows this memory as available, `htop`
+  as used. The real figure is `MemAvailable` minus (`KReclaimable` minus `SReclaimable`). A reboot empties the pool.
 
 **TensorRT engines.** `--export --build` in one process runs out of memory, so export first and build separately:
 
@@ -132,10 +135,15 @@ over the arm joints against fp32 on 40 held-out observations, where two noise se
 | vision, prefix and expert all bf16 | 140 ms | 0.009 / 0.018 / 0.097 rad |
 | vision, prefix and expert all fp16 | 129 ms | 0.005 / 0.011 / 0.064 rad |
 | FP8 prefix and expert, vision fp16 | 83 ms | 0.027 / 0.061 / 0.475 rad |
+| the same with the `mxfp8_attn16` prefix | 86 ms | 0.023 / 0.055 / 0.243 rad |
 
 bf16 runs at the full fp16 rate on this GPU, so fp16 gains little; FP8 is what makes the difference. Its errors are larger:
 evaluate it in `yamulator` before a live run. The GPU is capped at about 70 W and no tool on Linux raises that. Loading
 takes about 30 s once the engines are built.
+
+These are short runs. After a few minutes of back-to-back inference the laptop fell to about 27 W and 1.3 GHz (FP8: 82 -> 112 ms)
+at a GPU temperature of only 64 C, with the driver reporting thermal slowdown. Watch `nvidia-smi` when benchmarking and alternate
+the configurations you compare. Whether a long session at the robot's pace (GPU mostly idle) triggers it is untested.
 
 **Robot side.** The UI needs `ffmpeg`, and neither the CAN adapters nor the cameras have been tried on an ARM machine. Start at
 rung 1 of the verification ladder. The safety rules apply unchanged.
@@ -202,7 +210,7 @@ run as TensorRT engines; without any of them everything still works, slower.
 | stage | engine | how it gets built | switches |
 |---|---|---|---|
 | vision (SigLIP on the 3 images) | `trt_vision.py` | automatically on first load (1-3 min, cached in `trt_cache/`) | `YAM_TRT_VISION=0` to disable; `YAM_TRT_PRECISION=bf16` (default) or `fp16` |
-| prefix (Gemma, fills the KV cache) | `trt_prefix.py` | one-time export per checkpoint, below (about 1 min, 7 GB of disk) | `YAM_TRT_PREFIX=0`; `YAM_TRT_PREFIX_PRECISION=fp16` (default) or `bf16` (`mxfp8`: see the FP8 path below) |
+| prefix (Gemma, fills the KV cache) | `trt_prefix.py` | one-time export per checkpoint, below (about 1 min, 7 GB of disk) | `YAM_TRT_PREFIX=0`; `YAM_TRT_PREFIX_PRECISION=fp16` (default) or `bf16` (`mxfp8`, `mxfp8_attn16`: see the FP8 path below) |
 | action expert (the 10 flow-matching steps) | `trt_expert.py` | one-time export per checkpoint, below (under 1 min, 1.6 GB) | **opt-in**: `YAM_TRT_EXPERT=1`; `YAM_TRT_EXPERT_PRECISION=fp16` (default) or `bf16` (`mxfp8`: see the FP8 path below) |
 
 Exports (on unified-memory ARM machines export and build separately, see "ARM machines"; stop the server first, they
@@ -261,6 +269,27 @@ error is 0.008 rad median and 0.024 rad at the 90th percentile, about 3 times th
 0.30 at the 90th percentile). In closed loop (`yamulator`, 90 paired scenes) lifts were 69 of 90 against 68 for the
 default: no measurable difference. Constraints: batch size 1, a prefix length that is a multiple of 96 tokens (the
 default 864 is), action-expert head dimension 256; the constructors assert them. Unset the variables to go back.
+
+**FP8 outliers and the `mxfp8_attn16` prefix** (only on the `rtx-spark-support` branch for now). Where the FP8 errors come from,
+measured on the RTX Spark with 40 held-out observations:
+
+- The prefix causes them, not the FP8 expert, and it is not a bug: the kernels match an ideal FP8 calculation (8.1% against 8.0%
+  error in the cached keys). Every GEMM adds a similar share, and scenes close to a decision amplify the sum. The worst case
+  (0.475 rad) is an idle arm starting its next reach about 4 steps early.
+- For scale, the error is comparable to camera noise of +-2 to 4 brightness levels (of 255) on the unquantized prefix. It is
+  not always neutral: in that worst scene, over 64 seeds, FP8 made the arm start moving more often.
+
+`YAM_TRT_PREFIX_PRECISION=mxfp8_attn16` keeps the attention GEMMs of the prefix in fp16 and only the MLP (about 90% of the
+arithmetic) in FP8; everything else is as for `mxfp8`, so in the command above only that variable changes. Cost: about 3 ms
+per inference (RTX Spark, alternating runs).
+
+| prefix (FP8 expert, fp16 vision) | error vs fp32, median / 90th pct / worst of 40 | changes over 0.1 rad / 0.3 rad (16 scenes x 6 seeds, vs the unquantized prefix) |
+|---|---|---|
+| `mxfp8` | 0.027 / 0.061 / 0.475 rad | 13.5% / 3.1% |
+| `mxfp8_attn16` | 0.023 / 0.055 / 0.243 rad | 4-6% / 1.0% |
+
+It has not been run in `yamulator`, on the rig or on an RTX 5090. Prefer it over `mxfp8` when trying FP8, and compare both in
+`yamulator` before a live run. Changing `mxq.cu` means the kernels are compiled once more, so `nvcc` must be available.
 
 Stop the server with `.venv/bin/python -m prism_pi.policy.client shutdown`.
 One model at a time: while the server is up, loading the model in another process can run out of VRAM.

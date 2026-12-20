@@ -80,6 +80,21 @@ extern "C" __global__ void mx_rmsnorm_quant(const __half *x, const float *gain, 
     emit(v, q + (size_t)row * K + blk * 32, s, row, blk, (nb + 3) >> 2);
 }
 
+// The same RMSNorm with a plain fp16 output, for GEMMs that stay in fp16 (MXPrefix(attn_fp16=True)).
+extern "C" __global__ void rmsnorm_f16(const __half *x, const float *gain, __half *y, int rows, int K, float eps) {
+    __shared__ float part[1024];
+    int row = blockIdx.x, blk = threadIdx.x, nb = K >> 5;
+    const __half2 *p = (const __half2 *)(x + (size_t)row * K + blk * 32);
+    float v[32], acc = 0.0f;
+    for (int i = 0; i < 16; i++) { float2 f = __half22float2(p[i]); v[2 * i] = f.x; v[2 * i + 1] = f.y; acc += f.x * f.x + f.y * f.y; }
+    part[blk] = acc; __syncthreads();
+    for (int st = 1; st < nb; st <<= 1) { if ((blk & (2 * st - 1)) == 0 && blk + st < nb) part[blk] += part[blk + st]; __syncthreads(); }
+    float inv = rsqrtf(part[0] / (float)K + eps);
+    const float *g = gain + blk * 32;
+    __half2 *o = (__half2 *)(y + (size_t)row * K + blk * 32);
+    for (int i = 0; i < 16; i++) o[i] = __floats2half2_rn(v[2 * i] * inv * g[2 * i], v[2 * i + 1] * inv * g[2 * i + 1]);
+}
+
 // Splits the merged q|k|v GEMM output (L, (H + 2) * hd), applies RoPE to q and k, scales q by the attention scaling,
 // and writes q as (H, L, hd), k and v as (L, hd) (straight into the KV-cache buffers). cs = cos | sin tables (2, L, hd / 2), fp32.
 extern "C" __global__ void rope_split(const __half *qkv, const float *cs, __half *qo, __half *ko, __half *vo, int L, int H, int hd, float qscale) {

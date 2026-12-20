@@ -13,6 +13,10 @@ What runs here, per Gemma layer (L = 864 tokens, batch 1), everything on torch's
 The kernels are in mxq.cu (compiled once with nvcc to a cubin, loaded through the CUDA driver API). The last layer
 stops after its k / v (nothing downstream of the last KV is used). The whole pass is replayed as one CUDA graph.
 
+attn_fp16=True (YAM_TRT_PREFIX_PRECISION=mxfp8_attn16) keeps the q|k|v and o GEMMs in fp16 and only the MLP, about 90% of the
+arithmetic, in MXFP8. FP8 rounding adds a similar error in every GEMM and scenes close to a decision amplify it; this takes
+the attention share away for ~3 ms per inference on an RTX Spark (2026-12-19: action changes over 0.1 rad 13.5% -> 4-6%).
+
 Weights are quantized once at construction (from whatever dtype the model holds). Activations are quantized at every
 call with scales computed from the data, so there is no calibration set.
 Interface = trt_prefix.TRTPrefix: __call__(inputs_embeds (1,L,D), attention_mask_4d (1,1,L,L) additive, position_ids (1,L),
@@ -31,7 +35,7 @@ ROOT = Path(__file__).resolve().parent   # the kernel sources (mxq.cu, mxe.cu) s
 E8, E8M0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
 BW, SWZ = ScalingType.BlockWise1x32, SwizzleType.SWIZZLE_32_4_4
 MASK_MIN = -6.0e4
-KERNELS = (b"mx_quant", b"mx_quant_gelu_mul", b"mx_rmsnorm_quant", b"rope_split", b"attn_softmax")
+KERNELS = (b"mx_quant", b"mx_quant_gelu_mul", b"mx_rmsnorm_quant", b"rmsnorm_f16", b"rope_split", b"attn_softmax")
 
 
 def supported() -> bool:
@@ -114,8 +118,18 @@ class _W:
         return F.scaled_mm(xq, self.b, sa, BW, self.sb, BW, swizzle_a=SWZ, swizzle_b=SWZ, output_dtype=torch.float16)
 
 
+class _W16:
+    """fp16 weight of one (merged) linear: the drop-in for _W where a GEMM stays in fp16."""
+
+    def __init__(self, *weights):
+        self.b = torch.cat([x.detach().to("cuda", torch.float32) for x in weights], 0).to(torch.float16).t().contiguous()
+
+    def __call__(self, x):
+        return torch.mm(x, self.b)
+
+
 class MXPrefix:
-    def __init__(self, lm, L: int = 864, log=print, graph: bool = True):
+    def __init__(self, lm, L: int = 864, log=print, graph: bool = True, attn_fp16: bool = False):
         if not supported():
             raise RuntimeError("MXFP8 prefix needs a Blackwell GPU (compute capability >= 10.0) and torch scaled_mm")
         cfg = lm.config
@@ -124,15 +138,16 @@ class MXPrefix:
         assert cfg.num_key_value_heads == 1 and self.D % 32 == 0 and self.I % 32 == 0 and self.D // 32 <= 1024
         self.scaling = float(self.hd ** -0.5)
         self.dt = torch.float16
+        self.attn_fp16 = attn_fp16; WA = _W16 if attn_fp16 else _W          # the q|k|v and o GEMMs
         self.kern = _Kernels(log)
         self.inv_freq = lm.rotary_emb.inv_freq.detach().to("cuda", torch.float32)
         t0 = time.time()
         self.layers = []
         for i, lyr in enumerate(lm.layers[: self.n_layers]):
             a, m = lyr.self_attn, lyr.mlp
-            d = dict(g1=(1.0 + lyr.input_layernorm.weight.detach().float()).to("cuda").contiguous(), qkv=_W(a.q_proj.weight, a.k_proj.weight, a.v_proj.weight))
+            d = dict(g1=(1.0 + lyr.input_layernorm.weight.detach().float()).to("cuda").contiguous(), qkv=WA(a.q_proj.weight, a.k_proj.weight, a.v_proj.weight))
             if i < self.n_layers - 1:
-                d.update(g2=(1.0 + lyr.post_attention_layernorm.weight.detach().float()).to("cuda").contiguous(), o=_W(a.o_proj.weight),
+                d.update(g2=(1.0 + lyr.post_attention_layernorm.weight.detach().float()).to("cuda").contiguous(), o=WA(a.o_proj.weight),
                          gu=_W(m.gate_proj.weight, m.up_proj.weight), down=_W(m.down_proj.weight))
             self.layers.append(d)
         z = lambda *shape, dt=torch.float16: torch.zeros(*shape, dtype=dt, device="cuda")
@@ -140,10 +155,13 @@ class MXPrefix:
         self.qD = z(L, self.D, dt=E8); self.sD = z(scale_len(L, self.D), dt=E8M0)
         self.qI = z(L, self.I, dt=E8); self.sI = z(scale_len(L, self.I), dt=E8M0)
         self.qrot = z(self.H * L, self.hd)
+        if attn_fp16:
+            self.nrm = z(L, self.D)                       # normalized input of the q|k|v GEMM
         self.s_x = z(1, L, self.D); self.s_mask = z(1, 1, L, L, dt=torch.float32); self.s_pos = torch.arange(L, device="cuda")[None]
         self.graph = None; self.n_calls = 0
         nbytes = sum(w.b.numel() + w.sb.numel() for d in self.layers for w in d.values() if isinstance(w, _W))
-        log(f"[mx_prefix] {self.n_layers} Gemma layers quantized to MXFP8 in {time.time() - t0:.1f} s ({nbytes / 2**30:.2f} GiB), L={L}")
+        what = "Gemma layers: MLP quantized to MXFP8, attention fp16," if attn_fp16 else "Gemma layers quantized to MXFP8"
+        log(f"[mx_prefix] {self.n_layers} {what} in {time.time() - t0:.1f} s ({nbytes / 2**30:.2f} GiB), L={L}")
         if graph:
             self._capture()
 
@@ -162,8 +180,12 @@ class MXPrefix:
         cs = torch.stack((fr.cos(), fr.sin())).contiguous()                                  # (2, L, hd / 2) fp32
         nb = D // 32
         for i, ly in enumerate(self.layers):
-            K.launch(b"mx_rmsnorm_quant", L, nb, ptr(h), ptr(ly["g1"]), ptr(self.qD), ptr(self.sD), L, D, self.eps)
-            qkv = ly["qkv"](self.qD, self.sD)                                                # (L, (H + 2) * hd)
+            if self.attn_fp16:
+                K.launch(b"rmsnorm_f16", L, nb, ptr(h), ptr(ly["g1"]), ptr(self.nrm), L, D, self.eps)
+                qkv = ly["qkv"](self.nrm)
+            else:
+                K.launch(b"mx_rmsnorm_quant", L, nb, ptr(h), ptr(ly["g1"]), ptr(self.qD), ptr(self.sD), L, D, self.eps)
+                qkv = ly["qkv"](self.qD, self.sD)                                            # (L, (H + 2) * hd)
             k, v = self.keys[i, 0, 0], self.values[i, 0, 0]
             n = L * (H + 2) * (hd // 2)
             K.launch(b"rope_split", (n + 255) // 256, 256, ptr(qkv), ptr(cs), ptr(self.qrot), ptr(k), ptr(v), L, H, hd, self.scaling)
@@ -172,8 +194,11 @@ class MXPrefix:
             att = torch.mm(self.qrot, k.t())                                                 # (H * L, L): the single kv head serves every query head
             K.launch(b"attn_softmax", H * L, 256, ptr(att), ptr(mask), H * L, L)
             o = torch.mm(att, v).view(H, L, hd).transpose(0, 1).reshape(L, H * hd)
-            K.launch(b"mx_quant", (L * nb + 127) // 128, 128, ptr(o), ptr(self.qD), ptr(self.sD), L, D, D)
-            h = h + ly["o"](self.qD, self.sD)
+            if self.attn_fp16:
+                h = h + ly["o"](o)
+            else:
+                K.launch(b"mx_quant", (L * nb + 127) // 128, 128, ptr(o), ptr(self.qD), ptr(self.sD), L, D, D)
+                h = h + ly["o"](self.qD, self.sD)
             K.launch(b"mx_rmsnorm_quant", L, nb, ptr(h), ptr(ly["g2"]), ptr(self.qD), ptr(self.sD), L, D, self.eps)
             gu = ly["gu"](self.qD, self.sD)                                                  # (L, 2 * I): gate | up
             K.launch(b"mx_quant_gelu_mul", (L * (I // 32) + 127) // 128, 128, ptr(gu), ptr(gu) + 2 * I, ptr(self.qI), ptr(self.sI), L, I, 2 * I)

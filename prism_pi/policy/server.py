@@ -37,9 +37,10 @@ PREFIX_LEN = 3 * 256 + PROMPT_MAX_TOKENS   # prefix tokens = 3 images x 256 + pr
 TRT_VISION = os.environ.get("YAM_TRT_VISION", "1") == "1"   # TensorRT SigLIP (trt_vision.py); set 0 for eager
 TRT_PRECISION = os.environ.get("YAM_TRT_PRECISION", "bf16")   # bf16 = same dtype as the rest of the model (fp16 is ~2 ms faster)
 TRT_PREFIX = os.environ.get("YAM_TRT_PREFIX", "1") == "1"      # TensorRT Gemma prefix (trt_prefix.py); needs the ONNX in trt_cache/
-TRT_PREFIX_PRECISION = os.environ.get("YAM_TRT_PREFIX_PRECISION", "fp16")   # fp16 | bf16 (each needs its own export) | mxfp8
+TRT_PREFIX_PRECISION = os.environ.get("YAM_TRT_PREFIX_PRECISION", "fp16")   # fp16 | bf16 (each needs its own export) | mxfp8 | mxfp8_attn16
 # mxfp8 = not a TensorRT engine: mx_prefix.py, a custom executor with block-scaled FP8 GEMMs (Blackwell GPUs only; no export,
 # weights quantized at load in < 1 s; needs nvcc once to compile mxq.cu). Opt-in, experimental (2026-11-16).
+# mxfp8_attn16 = the same executor with the attention GEMMs in fp16, only the MLP in FP8: smaller errors, slightly slower.
 TRT_EXPERT = os.environ.get("YAM_TRT_EXPERT", "0") == "1"      # TensorRT action expert (trt_expert.py), opt-in; needs the ONNX in trt_cache/
 TRT_EXPERT_PRECISION = os.environ.get("YAM_TRT_EXPERT_PRECISION", "fp16")   # fp16 | bf16 (each needs its own export) | mxfp8
 # mxfp8 = mx_expert.py, a custom FP8 executor of the denoising step (Blackwell GPUs only; no export; needs nvcc once).
@@ -126,9 +127,9 @@ class PolicyHost:
                 try:
                     from prism_pi.policy import trt_prefix
                     lm_ = self.policy.model.paligemma_with_expert.paligemma.model.language_model
-                    if plans["prefix"] == "mxfp8":   # custom MXFP8 executor (same call interface as TRTPrefix)
+                    if plans["prefix"] in ("mxfp8", "mxfp8_attn16"):   # custom MXFP8 executor (same call interface as TRTPrefix)
                         from prism_pi.policy import mx_prefix
-                        self.fast.trt_lm = mx_prefix.MXPrefix(lm_, PREFIX_LEN, log=log)
+                        self.fast.trt_lm = mx_prefix.MXPrefix(lm_, PREFIX_LEN, log=log, attn_fp16=plans["prefix"] == "mxfp8_attn16")
                     else:
                         self.fast.trt_lm = trt_prefix.TRTPrefix(plans["prefix"], PREFIX_LEN, lm_.config.num_hidden_layers, log=log, precision=TRT_PREFIX_PRECISION)
                 except Exception as e:
@@ -220,11 +221,11 @@ class PolicyHost:
             try:
                 from prism_pi.policy import trt_prefix
                 lm_ = pwe.paligemma.model.language_model
-                if TRT_PREFIX_PRECISION == "mxfp8":
+                if TRT_PREFIX_PRECISION in ("mxfp8", "mxfp8_attn16"):
                     from prism_pi.policy import mx_prefix
                     if not mx_prefix.supported():
                         raise RuntimeError("the MXFP8 prefix executor needs a Blackwell GPU (compute capability >= 10.0)")
-                    plans["prefix"] = "mxfp8"          # nothing to build: the executor quantizes the weights once the model is on the GPU
+                    plans["prefix"] = TRT_PREFIX_PRECISION   # nothing to build: the executor quantizes the weights once the model is on the GPU
                 else:
                     onnx_ = trt_prefix.onnx_path(lm_, PREFIX_LEN, TRT_PREFIX_PRECISION)
                     if not onnx_.exists():
