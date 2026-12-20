@@ -15,6 +15,7 @@ deployment machine and tell it to set up the rollout code. In practice, this req
 - Identify the arms -- your agent can do this by moving the wrists and watching for changes -- and have it write you a JSON rig mapping file following the example in `config/`.
 - Open the Web UI on a remote machine or your phone and carefully run some real inference. Make sure there is a robust network connection between the frontend and the backend since the E-stop
 goes through the connection as well -- operating from a remote machine protects you from the arms, but not the arms from themselves.
+
 By default, the execution server uses an arbiter to prevent both arms from reaching for the same pick and place target -- we found this was helpful for minimizing the risk of camera damage
 during tests. Obviously, you want this disabled for bimanual tasks. 
 

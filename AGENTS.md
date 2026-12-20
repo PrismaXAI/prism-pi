@@ -39,9 +39,10 @@ This software moves two robot arms. For an agent:
 3. Commands that make the arms go limp (zero torque; an arm that is holding a raised pose will drop):
    `-m prism_pi.rig.dryrun`, the executor with `--dry`, the i2rt survey tool, and the E-STOP. Arms must be resting
    or supported first.
-4. Safe at any time (no CAN traffic): the policy server and its client, `tools/bench_precision.py`,
-   `tools/build_trt_plan.py`, the web UI itself, a UI session with `"dry": true`, `-m prism_pi.control.offline_test`,
-   `-m prism_pi.rollout_to_lerobot`, `tools/run_stats.py`, `tools/rec_tools.py`, `tools/make_ckpt_shim.py`.
+4. Safe at any time (no CAN traffic): the policy server and its client, the web UI itself, a UI session with
+   `"dry": true`, `-m prism_pi.control.offline_test`, `-m prism_pi.rollout_to_lerobot`, `tools/run_stats.py`,
+   `tools/rec_tools.py`, `tools/make_ckpt_shim.py`; on `rtx-spark-support` also `tools/bench_precision.py` and
+   `tools/build_trt_plan.py`.
 5. The E-STOP (red bar in the UI, or `curl -X POST localhost:8080/estop`) kills the control processes, sends
    motor-off to both buses and writes the latch file `ESTOP`. Do not delete the latch yourself to get a run
    going: the user clears it with "Reset latch" after checking the rig. It is a software stop; the user should
@@ -405,7 +406,7 @@ Rig geometry matters as much as software. What we measured, in the simulator and
 | `prism_pi/rollout_to_lerobot.py` | rollout + frame recording -> LeRobot dataset |
 | `prism_pi/paths.py` | every file location (config, e-stop latch, state files, outputs) in one place |
 | `config/` | `rig_mapping.example.json`, `checkpoints.example.json`, `sag_table.example.json`; your copies without `.example` live next to them |
-| `tools/` | `identify_arms.py`, `calibrate_gripper.py`, `probe_tip_height.py` (kinematic zero check with a ruler), `probe_cam_latency.py`, `replay_dataset_actions.py` (open-loop convention check), `make_ckpt_shim.py`, `build_trt_plan.py` (TensorRT plan from an exported ONNX without loading the model), `bench_precision.py` (latency and error against fp32 of one precision configuration), `run_stats.py`, `rec_tools.py` |
+| `tools/` | `identify_arms.py`, `calibrate_gripper.py`, `probe_tip_height.py` (kinematic zero check with a ruler), `probe_cam_latency.py`, `replay_dataset_actions.py` (open-loop convention check), `make_ckpt_shim.py`, `run_stats.py`, `rec_tools.py`; only on the `rtx-spark-support` branch: `build_trt_plan.py` (TensorRT plan from an exported ONNX without loading the model), `bench_precision.py` (latency and error against fp32 of one precision configuration) |
 | `assets/yam/yam.urdf` | arm kinematics for the FK-based limits |
 | `rig_up.sh`, `patches/` | station start-up; optional patch for the i2rt SDK |
 
